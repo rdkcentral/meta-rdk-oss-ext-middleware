@@ -2,8 +2,9 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
 SRC_URI:append = " \
     file://dnsmasq-no-negcache.conf \
-    file://NM_no_route_metric_penalty.patch \
 "
+
+SRC_URI:remove = "file://connectivity-check.patch"
 
 EXTRA_OEMESON:append = " -Dmore_asserts=no"
 
