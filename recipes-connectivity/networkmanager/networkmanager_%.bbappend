@@ -3,6 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 SRC_URI:append = " \
     file://dnsmasq-no-negcache.conf \
     file://IPv4linklocal-fallback.patch \
+    file://IPv4linklocal-rfc3927-rate-limit-and-reprobe.patch \
 "
 
 EXTRA_OEMESON:append = " -Dmore_asserts=no"

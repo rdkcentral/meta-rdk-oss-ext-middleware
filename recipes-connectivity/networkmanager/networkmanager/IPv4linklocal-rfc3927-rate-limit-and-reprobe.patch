@@ -1,0 +1,182 @@
+From: NetworkManager backport <rdk@localhost>
+Subject: [PATCH 4/4] l3-ipv4ll: RFC 3927 conflict rate limiting and no
+ device failure on IPv4LL re-probe
+
+Bonjour Conformance Test (BCT 1.5.4) link-local failures seen with
+0001-nm-1.43.7-native-ipv4ll-fallback.patch, which avahi-autoipd passes:
+
+1. PROBING: "Expected 60000 ms between probes, but measured 627 ..."
+   NM picked a new candidate immediately after every conflict.
+   RFC 3927 2.2.1 requires that after MAX_CONFLICTS (10) conflicts, a
+   host probes at most one new address per RATE_LIMIT_INTERVAL (60 s).
+
+   nm-l3-ipv4ll.c now counts conflicts (an address is given up because
+   its ACD state is USED/CONFLICT/EXTERNAL_REMOVED). Once the count
+   reaches 10, it stops using the address and starts a 60 s timer.
+   Each new candidate after that also waits 60 s. The count resets to
+   0 when an address reaches READY or DEFENDING (claimed), as
+   avahi-autoipd does. The IPv4LL "timed out" timer
+   (5 x dad-timeout = 45 s) is cleared during the wait, so the planned
+   wait is not reported as a failure.
+
+2. SUBSEQUENT CONFLICTS: "Did not receive any announcement after
+   probing phase". After losing a configured address to a conflict,
+   NM started probing a new address, then restarted with the very
+   first address (generation 0, 169.254.211.164 in the log).
+   _dev_ipll4_notify_event() mapped "not good and previously READY"
+   to NM_DEVICE_IP_STATE_FAILED. That failed IPv4 and re-activated
+   the connection with a new NML3IPv4LL instance, so address selection
+   started over. When NML3IPv4LL is in PROBING state (re-probing after
+   a conflict), the link-local state is now kept PENDING instead.
+   Timeout, link loss and disable still fail as before.
+
+Upstream NetworkManager (main, checked 2026-12) has neither behavior.
+This is a local change, not a backport.
+
+Applies after patches 0001, 0002 and 0003 of this series.
+Validation done: applies cleanly in sequence to pristine 1.43.7-dev
+(2e3fabae). NOT compiled or run by the author; verify with a Yocto
+build, then BCT, and with NM TRACE logging for domain IP4
+("addr-gen: conflict #N", "rate limiting new probes").
+---
+diff -Naur a/src/core/devices/nm-device.c b/src/core/devices/nm-device.c
+--- a/src/core/devices/nm-device.c	2026-12-21 11:53:26
++++ b/src/core/devices/nm-device.c	2026-12-21 11:53:26
+@@ -10099,6 +10099,12 @@
+                && nm_l3_ipv4ll_is_timed_out(priv->ipll_data_4.v4.ipv4ll)) {
+         l3cd  = NULL;
+         state = NM_DEVICE_IP_STATE_FAILED;
++    } else if (ipv4ll_state == NM_L3_IPV4LL_STATE_PROBING) {
++        /* The address was lost to a conflict and IPv4LL is probing a new one
++         * (RFC 3927, section 2.5). That is not a failure; failing here would
++         * deactivate the connection and restart address selection. */
++        l3cd  = NULL;
++        state = NM_DEVICE_IP_STATE_PENDING;
+     } else {
+         l3cd  = NULL;
+         state = (priv->ipll_data_4.state == NM_DEVICE_IP_STATE_PENDING) ? NM_DEVICE_IP_STATE_PENDING
+diff -Naur a/src/core/nm-l3-ipv4ll.c b/src/core/nm-l3-ipv4ll.c
+--- a/src/core/nm-l3-ipv4ll.c	2026-12-21 11:53:26
++++ b/src/core/nm-l3-ipv4ll.c	2026-12-21 11:53:26
+@@ -14,6 +14,10 @@
+ 
+ #define TIMED_OUT_TIME_FACTOR 5u
+ 
++/* RFC 3927, section 9 */
++#define IPV4LL_MAX_CONFLICTS            10u
++#define IPV4LL_RATE_LIMIT_INTERVAL_MSEC 60000u
++
+ /*****************************************************************************/
+ 
+ typedef enum {
+@@ -39,6 +43,7 @@
+     NML3CfgCommitTypeHandle *l3cfg_commit_handle;
+     GSource                 *state_change_on_idle_source;
+     GSource                 *timed_out_source;
++    GSource                 *rate_limit_source;
+     const NML3ConfigData    *l3cd;
+     const NMPObject         *plobj;
+     struct {
+@@ -47,6 +52,7 @@
+     } seed;
+     gint64          timed_out_expiry_msec;
+     gulong          l3cfg_signal_notify_id;
++    guint           n_conflicts;
+     NML3IPv4LLState state;
+     NMEtherAddr     seed_mac;
+     NMEtherAddr     mac;
+@@ -55,6 +61,7 @@
+     bool            notify_on_idle : 1;
+     bool            reg_changed : 1;
+     bool            l3cd_timeout_msec_changed : 1;
++    bool            rate_limit_new_addr : 1;
+ 
+     /* not yet used. */
+     bool seed_reset_generation : 1;
+@@ -779,6 +786,17 @@
+     return TRUE;
+ }
+ 
++static gboolean
++_ipv4ll_rate_limit_timeout_cb(gpointer user_data)
++{
++    NML3IPv4LL *self = user_data;
++
++    nm_clear_g_source_inst(&self->rate_limit_source);
++    _LOGT("addr-gen: rate limit interval expired");
++    _ipv4ll_state_change(self, TRUE);
++    return G_SOURCE_REMOVE;
++}
++
+ static void
+ _ipv4ll_state_change(NML3IPv4LL *self, gboolean is_on_idle_handler)
+ {
+@@ -856,7 +874,44 @@
+         }
+     }
+ 
++    if (self->rate_limit_source) {
++        /* Too many conflicts. Wait for RATE_LIMIT_INTERVAL before probing a new address. */
++        goto out_notify;
++    }
++
+     generate_new_addr = FALSE;
++    if (self->rate_limit_new_addr) {
++        self->rate_limit_new_addr = FALSE;
++        generate_new_addr         = TRUE;
++    } else if (self->addr != 0u
++               && !_acd_info_is_good(_ipv4ll_l3cfg_get_acd_addr_info(self, self->addr))) {
++        char sbuf_addr[NM_INET_ADDRSTRLEN];
++
++        self->n_conflicts++;
++        _LOGT("addr-gen: conflict #%u for %s",
++              self->n_conflicts,
++              nm_inet4_ntop(self->addr, sbuf_addr));
++
++        if (self->n_conflicts >= IPV4LL_MAX_CONFLICTS) {
++            /* RFC 3927, section 2.2.1: after MAX_CONFLICTS, probe at most one new
++             * address per RATE_LIMIT_INTERVAL. Stop using the conflicting address now
++             * and pick the next one when the timer expires. */
++            _LOGD("addr-gen: %u conflicts, rate limiting new probes for %u msec",
++                  self->n_conflicts,
++                  IPV4LL_RATE_LIMIT_INTERVAL_MSEC);
++            self->rate_limit_new_addr = TRUE;
++            self->rate_limit_source   = nm_g_timeout_add_source(IPV4LL_RATE_LIMIT_INTERVAL_MSEC,
++                                                              _ipv4ll_rate_limit_timeout_cb,
++                                                              self);
++            _l3cd_config_remove(self);
++            /* Waiting is intended, not a failure. Don't let the timed-out timer fire. */
++            _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_IS_NOT_TIMED_OUT);
++            _ipv4ll_set_state(self, NM_L3_IPV4LL_STATE_PROBING);
++            goto out_notify;
++        }
++        generate_new_addr = TRUE;
++    }
++
+     while (TRUE) {
+         _ipv4ll_addrgen(self, generate_new_addr);
+         acd_info = _ipv4ll_l3cfg_get_acd_addr_info(self, self->addr);
+@@ -873,11 +928,13 @@
+         _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_HAVE_TIMER_RUNNING);
+         goto out_is_good_1;
+     case NM_L3_ACD_ADDR_STATE_READY:
+-        new_state = NM_L3_IPV4LL_STATE_READY;
++        new_state         = NM_L3_IPV4LL_STATE_READY;
++        self->n_conflicts = 0;
+         _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_HAVE_TIMER_RUNNING);
+         goto out_is_good_1;
+     case NM_L3_ACD_ADDR_STATE_DEFENDING:
+-        new_state = NM_L3_IPV4LL_STATE_DEFENDING;
++        new_state         = NM_L3_IPV4LL_STATE_DEFENDING;
++        self->n_conflicts = 0;
+         _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_IS_NOT_TIMED_OUT);
+         goto out_is_good_1;
+     case NM_L3_ACD_ADDR_STATE_EXTERNAL_REMOVED:
+@@ -1032,6 +1089,7 @@
+ 
+     nm_clear_g_source_inst(&self->state_change_on_idle_source);
+     nm_clear_g_source_inst(&self->timed_out_source);
++    nm_clear_g_source_inst(&self->rate_limit_source);
+ 
+     nm_clear_g_signal_handler(self->l3cfg, &self->l3cfg_signal_notify_id);
+ 
