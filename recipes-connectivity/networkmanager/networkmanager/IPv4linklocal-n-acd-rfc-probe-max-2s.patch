@@ -1,0 +1,151 @@
+From: NetworkManager backport <rdk@localhost>
+Subject: [PATCH 6/6] n-acd/l3-ipv4ll: RFC PROBE_MAX of 2 seconds and retry the
+ previous link-local address after reconnect
+
+Two Bonjour Conformance Test (BCT 1.5.4) findings, which avahi-autoipd
+does not have:
+
+1. SUBSEQUENT CONFLICTS (FAILED):
+     ERROR: Identical ARP probes are more than two seconds apart.
+
+   n-acd schedules the gap between ARP probes as a random value in
+   [PROBE_MIN, PROBE_MAX). Upstream n-acd uses PROBE_MAX = 3 s, but
+   RFC 3927 section 9 and RFC 5227 section 1.1 both define it as 2 s.
+   About half of all probe gaps exceeded 2 s, so the test failed
+   intermittently.
+
+   Fix: N_ACD_RFC_PROBE_MAX_NSEC = 2/9 ms. With NM's default multiplier
+   of 9000 (ipv4.dad-timeout unset) the gap is 1-2 s. A full probe
+   takes at most 1+2+2+2 = 7 s instead of 9 s, still within NM's ACD
+   probing timeout.
+
+2. CABLE CHANGE HANDLING (passed with an error line):
+     ERROR: Device did not check if it's original address was in use
+            before probing for a new address
+
+   After carrier loss, the connection is re-activated with a new
+   NML3IPv4LL instance. Its address generation starts again from the
+   first MAC-derived candidate, so NM forgot the address it had
+   claimed.
+
+   Fix: nm-l3-ipv4ll keeps the last claimed address per MAC address
+   in memory (READY or DEFENDING). The address survives instances
+   being recreated and is lost only when NetworkManager restarts. When
+   a new seed is set, that address is tried first (RFC 3927 section
+   2.1). It is probed normally; if it conflicts, generation continues
+   with the next MAC-derived candidate. On a fresh boot nothing is
+   remembered, so the first candidate is unchanged.
+
+Local change. Applies after 0001, 0004 and 0005 (and optionally
+0002/0003).
+Validation done: applies cleanly in sequence to pristine 1.43.7-dev.
+NOT compiled or run by the author.
+---
+diff -Naur a/src/core/nm-l3-ipv4ll.c b/src/core/nm-l3-ipv4ll.c
+--- a/src/core/nm-l3-ipv4ll.c	2026-12-22 16:31:17
++++ b/src/core/nm-l3-ipv4ll.c	2026-12-22 16:31:17
+@@ -385,7 +385,55 @@
+ 
+ /*****************************************************************************/
+ 
++/* Last claimed IPv4LL address per MAC address. Kept in memory so it survives
++ * NML3IPv4LL instances being recreated (e.g. after carrier loss and
++ * reactivation), similar to how avahi-autoipd remembers its address. */
++#define PREV_ADDRS_MAX 8u
++
++static struct {
++    NMEtherAddr mac;
++    in_addr_t   addr;
++} _prev_addrs[PREV_ADDRS_MAX];
++
++static in_addr_t
++_ipv4ll_prev_addr_get(const NMEtherAddr *mac)
++{
++    guint i;
++
++    for (i = 0; i < PREV_ADDRS_MAX; i++) {
++        if (_prev_addrs[i].addr != 0u && nm_ether_addr_equal(&_prev_addrs[i].mac, mac))
++            return _prev_addrs[i].addr;
++    }
++    return 0u;
++}
++
+ static void
++_ipv4ll_prev_addr_set(const NMEtherAddr *mac, in_addr_t addr)
++{
++    static guint next_evict = 0;
++    guint        i;
++    guint        idx = G_MAXUINT;
++
++    for (i = 0; i < PREV_ADDRS_MAX; i++) {
++        if (_prev_addrs[i].addr != 0u && nm_ether_addr_equal(&_prev_addrs[i].mac, mac)) {
++            idx = i;
++            break;
++        }
++        if (idx == G_MAXUINT && _prev_addrs[i].addr == 0u)
++            idx = i;
++    }
++    if (idx == G_MAXUINT) {
++        idx        = next_evict;
++        next_evict = (next_evict + 1u) % PREV_ADDRS_MAX;
++    }
++
++    _prev_addrs[idx].mac  = *mac;
++    _prev_addrs[idx].addr = addr;
++}
++
++/*****************************************************************************/
++
++static void
+ _ipv4ll_addrgen(NML3IPv4LL *self, gboolean generate_new_addr)
+ {
+     CSipHash  state;
+@@ -501,6 +549,17 @@
+ 
+     nm_assert(nm_ip4_addr_is_link_local(addr_new));
+ 
++    if (seed_changed) {
++        in_addr_t addr_prev = _ipv4ll_prev_addr_get(&self->seed_mac);
++
++        if (addr_prev != 0u && addr_prev != addr_new) {
++            /* RFC 3927, section 2.1: prefer the address used last time, e.g. after
++             * the cable was reconnected. Conflicts still go through normal probing. */
++            _LOGT("addr-gen: retry previously claimed address");
++            addr_new = addr_prev;
++        }
++    }
++
+     _LOGT("addr-gen: set address %s", nm_inet4_ntop(addr_new, sbuf_addr));
+     self->addr = addr_new;
+ }
+@@ -930,11 +989,13 @@
+     case NM_L3_ACD_ADDR_STATE_READY:
+         new_state         = NM_L3_IPV4LL_STATE_READY;
+         self->n_conflicts = 0;
++        _ipv4ll_prev_addr_set(&self->mac, self->addr);
+         _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_HAVE_TIMER_RUNNING);
+         goto out_is_good_1;
+     case NM_L3_ACD_ADDR_STATE_DEFENDING:
+         new_state         = NM_L3_IPV4LL_STATE_DEFENDING;
+         self->n_conflicts = 0;
++        _ipv4ll_prev_addr_set(&self->mac, self->addr);
+         _ipv4ll_set_timed_out_update(self, TIMED_OUT_STATE_IS_NOT_TIMED_OUT);
+         goto out_is_good_1;
+     case NM_L3_ACD_ADDR_STATE_EXTERNAL_REMOVED:
+diff -Naur a/src/n-acd/src/n-acd-probe.c b/src/n-acd/src/n-acd-probe.c
+--- a/src/n-acd/src/n-acd-probe.c	2026-12-22 16:31:17
++++ b/src/n-acd/src/n-acd-probe.c	2026-12-22 16:31:17
+@@ -62,7 +62,12 @@
+ #define N_ACD_RFC_PROBE_NUM                     (3)
+ #define N_ACD_RFC_PROBE_WAIT_NSEC               (UINT64_C(111111)) /* 1/9 ms */
+ #define N_ACD_RFC_PROBE_MIN_NSEC                (UINT64_C(111111)) /* 1/9 ms */
+-#define N_ACD_RFC_PROBE_MAX_NSEC                (UINT64_C(333333)) /* 3/9 ms */
++/*
++ * RFC 3927 and RFC 5227 both define PROBE_MAX as 2s. A value of 3/9 lets two
++ * probes be up to 3s apart, which the Bonjour Conformance Test rejects
++ * ("Identical ARP probes are more than two seconds apart").
++ */
++#define N_ACD_RFC_PROBE_MAX_NSEC                (UINT64_C(222222)) /* 2/9 ms */
+ #define N_ACD_RFC_ANNOUNCE_NUM                  (3)
+ #define N_ACD_RFC_ANNOUNCE_WAIT_NSEC            (UINT64_C(222222)) /* 2/9 ms */
+ #define N_ACD_RFC_ANNOUNCE_INTERVAL_NSEC        (UINT64_C(222222)) /* 2/9 ms */
