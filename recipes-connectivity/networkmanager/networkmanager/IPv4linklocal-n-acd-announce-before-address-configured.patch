@@ -1,0 +1,203 @@
+From: NetworkManager backport <rdk@localhost>
+Subject: [PATCH 5/5] n-acd/l3cfg: send the first IPv4 ARP announcement before
+ the address is configured
+
+Bonjour Conformance Test (BCT 1.5.4) failure, which avahi-autoipd passes:
+
+  START (PREMATURE MDNS PROBING)
+  Checking if the link-local address is used before the ARP announcement
+  ERROR: DUT probes for mDNS records too early
+  FAILED (PREMATURE MDNS PROBING)
+
+Cause: when ACD probing succeeds, n-acd raises READY and waits. NM then
+adds the address to the kernel, creates a defend probe, and only then
+n-acd sends the first ARP announcement. The mDNS responder on the
+device (avahi-daemon/mDNSResponder) sees the new address via netlink
+and starts mDNS probing from it inside that window, so mDNS traffic
+from 169.254.x.y appears before any ARP announcement.
+avahi-autoipd sends the first announcement and then adds the address,
+which is why it passes.
+
+Fix:
+- n-acd: when a probe with a timeout finishes successfully, send the
+  first announcement before raising N_ACD_EVENT_READY. Probes without
+  a timeout (NM's defend-only probes) are unchanged.
+- n-acd: new n_acd_probe_announce_continue(). Same as
+  n_acd_probe_announce(), but counts the first announcement as already
+  sent and schedules the next after ANNOUNCE_INTERVAL (2 s).
+- nm-l3cfg: remember when the early announcement was sent. If
+  announcing starts within 2 s of it, use
+  n_acd_probe_announce_continue(). Total announcements on the wire
+  (3) and their 2 s spacing are unchanged; only the first one moves
+  ahead of the address configuration.
+
+This affects every ACD probe that NM runs (IPv4LL and ipv4.dad-timeout
+addresses), which is consistent with RFC 5227/3927 announce ordering.
+Local change, not an upstream backport.
+
+Applies after 0001 (and optionally 0002-0004) of this series.
+Validation done: applies cleanly in sequence to pristine 1.43.7-dev
+(2e3fabae). NOT compiled or run by the author. Verify with a Yocto
+build, a tcpdump on the test link (first "ARP, Announcement" must
+precede the first UDP 5353 packet from 169.254.x.y), and BCT.
+---
+diff -Naur a/src/core/nm-l3cfg.c b/src/core/nm-l3cfg.c
+--- a/src/core/nm-l3cfg.c	2026-12-21 15:48:40
++++ b/src/core/nm-l3cfg.c	2026-12-21 15:48:40
+@@ -44,6 +44,9 @@
+ #define ACD_WAIT_TIME_CONFLICT_RESTART_MSEC     ((guint32) 120000u)
+ #define ACD_WAIT_TIME_ANNOUNCE_RESTART_MSEC     ((guint32) 30000u)
+ #define ACD_DEFENDCONFLICT_INFO_RATELIMIT_MSEC  ((guint32) 30000u)
++/* n-acd sends the first announcement when probing succeeds. If announcing starts
++ * within ANNOUNCE_INTERVAL of that, continue the sequence instead of restarting it. */
++#define ACD_EARLY_ANNOUNCE_VALID_MSEC ((gint64) 2000)
+ 
+ static gboolean
+ ACD_ADDR_SKIP(in_addr_t addr)
+@@ -94,6 +97,9 @@
+ 
+     gint64 last_defendconflict_timestamp_msec;
+ 
++    /* when n-acd sent the first announcement at the end of probing, or 0. */
++    gint64 early_announce_msec;
++
+     guint n_track_infos_alloc;
+ 
+     /* This is only relevant while in state NM_L3_ACD_ADDR_STATE_PROBING. It's the
+@@ -2007,6 +2013,27 @@
+ }
+ 
+ static void
++_l3_acd_data_announce(AcdData *acd_data, gint64 *p_now_msec)
++{
++    unsigned defend = _l3_acd_defend_type_to_nacd(acd_data->acd_defend_type_current);
++    gboolean cont   = FALSE;
++    int      r;
++
++    if (acd_data->early_announce_msec != 0) {
++        nm_utils_get_monotonic_timestamp_msec_cached(p_now_msec);
++        cont = (*p_now_msec - acd_data->early_announce_msec) < ACD_EARLY_ANNOUNCE_VALID_MSEC;
++        acd_data->early_announce_msec = 0;
++    }
++
++    if (cont)
++        r = n_acd_probe_announce_continue(acd_data->nacd_probe, defend);
++    else
++        r = n_acd_probe_announce(acd_data->nacd_probe, defend);
++    if (r != 0)
++        nm_assert_not_reached();
++}
++
++static void
+ _l3_acd_data_add(NML3Cfg              *self,
+                  const NML3ConfigData *l3cd,
+                  const NMPObject      *obj,
+@@ -2731,6 +2758,11 @@
+         switch (acd_data->info.state) {
+         case NM_L3_ACD_ADDR_STATE_PROBING:
+             nm_assert(acd_data->nacd_probe);
++            /* n-acd already sent the first announcement for a timed probe. */
++            if (acd_data->probing_timeout_msec > 0) {
++                acd_data->early_announce_msec =
++                    nm_utils_get_monotonic_timestamp_msec_cached(p_now_msec);
++            }
+             /* we theoretically could re-use this probe for defending. But as we
+              * may not start defending right away, it makes it more complicated. */
+             acd_data->nacd_probe = n_acd_probe_free(acd_data->nacd_probe);
+@@ -2744,10 +2776,7 @@
+                       _l3_acd_defend_type_to_string(acd_data->acd_defend_type_current,
+                                                     sbuf256,
+                                                     sizeof(sbuf256)));
+-            if (n_acd_probe_announce(acd_data->nacd_probe,
+-                                     _l3_acd_defend_type_to_nacd(acd_data->acd_defend_type_current))
+-                != 0)
+-                nm_assert_not_reached();
++            _l3_acd_data_announce(acd_data, p_now_msec);
+             return;
+         case NM_L3_ACD_ADDR_STATE_INIT:
+         case NM_L3_ACD_ADDR_STATE_USED:
+@@ -3040,10 +3069,7 @@
+                   _l3_acd_defend_type_to_string(acd_data->acd_defend_type_current,
+                                                 sbuf256,
+                                                 sizeof(sbuf256)));
+-        if (n_acd_probe_announce(acd_data->nacd_probe,
+-                                 _l3_acd_defend_type_to_nacd(acd_data->acd_defend_type_current))
+-            != 0)
+-            nm_assert_not_reached();
++        _l3_acd_data_announce(acd_data, p_now_msec);
+         return;
+     }
+ }
+diff -Naur a/src/n-acd/src/n-acd-probe.c b/src/n-acd/src/n-acd-probe.c
+--- a/src/n-acd/src/n-acd-probe.c	2026-12-21 15:48:40
++++ b/src/n-acd/src/n-acd-probe.c	2026-12-21 15:48:40
+@@ -453,7 +453,23 @@
+                          * the address, yet. We must first give the caller a
+                          * chance to configure the address (so they can answer
+                          * ARP requests), before announcing it.
++                         *
++                         * Exception: send the first announcement right now,
++                         * before the caller configures the address. Otherwise
++                         * services (e.g. an mDNS responder) may use the new
++                         * address before it was ever announced, which RFC 3927
++                         * conformance tests reject. This is the order
++                         * avahi-autoipd uses. The caller continues the
++                         * sequence with n_acd_probe_announce_continue().
++                         * Probes without a timeout skip probing entirely and
++                         * announce only via n_acd_probe_announce().
+                          */
++                        if (probe->timeout_multiplier) {
++                                r = n_acd_send(probe->acd, &probe->ip, &probe->ip);
++                                if (r && r != N_ACD_E_DROPPED)
++                                        return r;
++                        }
++
+                         r = n_acd_probe_raise(probe, NULL, N_ACD_EVENT_READY);
+                         if (r)
+                                 return r;
+@@ -707,6 +723,34 @@
+          * advance the state-machine outside of n_acd_dispatch().
+          */
+         n_acd_probe_schedule(probe, 0, 0);
++
++        return 0;
++}
++
++/**
++ * n_acd_probe_announce_continue() - continue announcing the configured IP address
++ * @probe:                      probe to operate on
++ * @defend:                     defense policy
++ *
++ * Like n_acd_probe_announce(), but the first announcement is considered
++ * already sent (at the end of a successful probe). The next announcement is
++ * sent after ANNOUNCE_INTERVAL, so the total count and spacing on the wire
++ * stay as specified.
++ *
++ * Return: 0 on success, N_ACD_E_INVALID_ARGUMENT in case the defense policy
++ *         is invalid, negative error code on failure.
++ */
++_c_public_ int n_acd_probe_announce_continue(NAcdProbe *probe, unsigned int defend) {
++        if (defend >= _N_ACD_DEFEND_N)
++                return N_ACD_E_INVALID_ARGUMENT;
++
++        probe->state = N_ACD_PROBE_STATE_ANNOUNCING;
++        probe->defend = defend;
++        probe->n_iteration = 1;
++
++        n_acd_probe_schedule(probe,
++                             N_ACD_TIMEOUT_RFC5227 * N_ACD_RFC_ANNOUNCE_INTERVAL_NSEC,
++                             0);
+ 
+         return 0;
+ }
+diff -Naur a/src/n-acd/src/n-acd.h b/src/n-acd/src/n-acd.h
+--- a/src/n-acd/src/n-acd.h	2026-12-21 15:48:40
++++ b/src/n-acd/src/n-acd.h	2026-12-21 15:48:40
+@@ -106,6 +106,7 @@
+ void n_acd_probe_get_userdata(NAcdProbe *probe, void **userdatap);
+ 
+ int n_acd_probe_announce(NAcdProbe *probe, unsigned int defend);
++int n_acd_probe_announce_continue(NAcdProbe *probe, unsigned int defend);
+ 
+ /* inline helpers */
+ 
